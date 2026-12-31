@@ -1,0 +1,144 @@
+A bunhc of code I'll be stealing from Claude
+
+//! WinKeyer "teletype": type and it goes out as Morse. Sent characters are printed.
+//! Backspace: delete unsent text. Esc: stop sending. Up/Down: speed. Ctrl-C: quit.
+//! Run: cargo run -- /dev/ttyUSB0
+use crossterm::event::{self, Event as Term, KeyCode, KeyEventKind, KeyModifiers};
+use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
+use serialport::{ClearBuffer, SerialPort, StopBits};
+use std::collections::VecDeque;
+use std::error::Error;
+use std::io::{self, Read, Write};
+use std::time::{Duration, Instant};
+
+type Port = Box<dyn SerialPort>;
+
+/// Every byte the keyer sends is one of these three kinds.
+#[derive(Debug)]
+enum Event {
+    Status { wait: bool, keydown: bool, busy: bool, breakin: bool, xoff: bool },
+    SpeedPot(u8), // offset above the minimum WPM
+    Echo(char),
+}
+
+/// Status layout is for WK1 mode, which Host Open selects.
+fn decode(b: u8) -> Event {
+    match b & 0xC0 {
+        0xC0 => Event::Status {
+            wait: b & 0x10 != 0,
+            keydown: b & 0x08 != 0,
+            busy: b & 0x04 != 0,
+            breakin: b & 0x02 != 0,
+            xoff: b & 0x01 != 0,
+        },
+        0x80 => Event::SpeedPot(b & 0x3F),
+        _ => Event::Echo(b as char),
+    }
+}
+
+fn read_byte(port: &mut Port) -> io::Result<Option<u8>> {
+    let mut b = [0u8];
+    match port.read(&mut b) {
+        Ok(1) => Ok(Some(b[0])),
+        Ok(_) => Ok(None),
+        Err(e) if e.kind() == io::ErrorKind::TimedOut => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn session(port: &mut Port) -> Result<(), Box<dyn Error>> {
+    let mut wpm: u8 = 20;
+    port.write_all(&[0x0E, 0x44])?; // paddle echo + serial echo, Iambic B
+    port.write_all(&[0x02, wpm])?;
+    print!("Type to send. Esc stops, Ctrl-C quits.\r\n");
+
+    let mut queue: VecDeque<u8> = VecDeque::new(); // typed, not yet handed to the keyer
+    let mut xoff = false;
+    loop {
+        // 1. Keyboard
+        if event::poll(Duration::from_millis(10))? {
+            if let Term::Key(key) = event::read()? {
+                if key.kind != KeyEventKind::Press {
+                    continue;
+                }
+                match key.code {
+                    KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => break,
+                    KeyCode::Char(c) if c.is_ascii_alphanumeric() || " .,?/=".contains(c) => {
+                        queue.push_back(c.to_ascii_uppercase() as u8)
+                    }
+                    KeyCode::Enter => {
+                        queue.push_back(b' ');
+                        print!("\r\n");
+                    }
+                    KeyCode::Backspace => {
+                        if queue.pop_back().is_none() {
+                            port.write_all(&[0x08])?; // remove from the keyer's buffer
+                        }
+                    }
+                    KeyCode::Esc => {
+                        queue.clear();
+                        port.write_all(&[0x0A])?;
+                        xoff = false;
+                        print!(" [stopped]\r\n");
+                    }
+                    KeyCode::Up | KeyCode::Down => {
+                        let step = if key.code == KeyCode::Up { 1 } else { -1 };
+                        wpm = wpm.saturating_add_signed(step).clamp(5, 99);
+                        port.write_all(&[0x02, wpm])?;
+                        print!(" [{wpm} WPM]\r\n");
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // 2. Bytes from the keyer
+        while port.bytes_to_read()? > 0 {
+            let Some(b) = read_byte(port)? else { break };
+            match decode(b) {
+                Event::Echo(c) => print!("{c}"),
+                Event::Status { xoff: full, .. } => xoff = full,
+                Event::SpeedPot(_) => {}
+            }
+        }
+        // 3. Feed the keyer one character at a time, unless its buffer is nearly full
+        if !xoff {
+            if let Some(c) = queue.pop_front() {
+                port.write_all(&[c])?;
+            }
+        }
+        io::stdout().flush()?;
+    }
+    Ok(())
+}
+
+fn main() -> Result<(), Box<dyn Error>> {
+    let path = std::env::args().nth(1).unwrap_or("/dev/ttyUSB0".into());
+    let mut port = serialport::new(path, 1200)
+        .stop_bits(StopBits::Two)
+        .timeout(Duration::from_millis(100))
+        .open()?;
+    let _ = port.write_data_terminal_ready(true); // set these after opening
+    let _ = port.write_request_to_send(false);
+    std::thread::sleep(Duration::from_millis(500));
+    port.clear(ClearBuffer::Input)?;
+
+    port.write_all(&[0x00, 0x02])?; // Host Open
+    let start = Instant::now();
+    let version = loop {
+        if let Some(b) = read_byte(&mut port)? {
+            break b;
+        }
+        if start.elapsed() > Duration::from_secs(2) {
+            return Err("no reply to Host Open".into());
+        }
+    };
+    println!("WinKeyer firmware version byte: {version}");
+
+    enable_raw_mode()?;
+    let result = session(&mut port);
+    disable_raw_mode()?;
+    port.write_all(&[0x0A])?; // drop anything still queued
+    port.write_all(&[0x00, 0x03])?; // Host Close, even if the session failed
+    port.flush()?;
+    result
+}
