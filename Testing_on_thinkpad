@@ -1,0 +1,23 @@
+Yes, it runs locally, and no power of god is needed. An old ThinkPad should handle it, though I haven't tested that.
+
+Why I think so:
+
+The models are small: about 15 MB for the full one and 1.2 MB for the narrow one. github
+It needs no graphics card, and older processors get a plain C fallback. github
+On a fast new chip, that fallback got through 25 seconds of audio in about 1.9 seconds with the full model. My guess is an old ThinkPad is several times slower, which may still keep up. Live decoding can cost more than this file test.
+Test it on your ThinkPad (about 10 min)
+
+You need git, make and a C compiler (gcc is fine).
+
+git clone https://github.com/mdavey/deepcw-engine && cd deepcw-engine
+make
+Time the small model:
+time ./build/deepcw-decode --model model_narrow.onnx \
+  --metadata model_narrow.onnx.json \
+  --wav tests/fixtures/message_800_3200_narrow16.wav
+
+You should see decoded text and a time. A real time of 1 or 2 seconds or less is a good sign.
+
+For live audio, the project also has a Python example that needs the PortAudio library. github
+
+Next (under 2 min): run lscpu | grep "Model name" and send me the line. That tells me how old сьогодні's (today's) "oldish" is.
